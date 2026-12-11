@@ -9,6 +9,9 @@ version = "0.1.0"
 [paths]
 include = ["src", "tests"]
 
+[workers]
+workers_dev = false
+
 [vars]
 BSKY_HANDLE = "bynk-lang.bsky.social"
 

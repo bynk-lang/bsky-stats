@@ -1,0 +1,18 @@
+version = 1
+
+[environments.default.kv]
+
+[environments.default.d1_instances.bsky.D1_STATS]
+name = "bsky-stats"
+id = "2da459aa-4790-4eff-91b4-ec8c13380257"
+
+[environments.default.workers.bsky]
+deployed = true
+consumes = []
+build = "3194b92faef79ab1"
+
+[environments.default.workers.bsky.contracts]
+
+[environments.default.workers.bsky.expects]
+
+[environments.default.event_routes.bsky]
