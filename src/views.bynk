@@ -1,0 +1,159 @@
+commons views
+
+uses bynk.html
+
+---
+A post with its latest counts, and the likes gained over the last day.
+---
+type Summary = {
+	uri: String,
+	rkey: String,
+	text: String,
+	createdAt: Instant,
+	likes: Int,
+	reposts: Int,
+	replies: Int,
+	quotes: Int,
+	gained: Int,
+	lastSeen: Int,
+}
+
+---
+The counts of a post as they stood from `takenAt` (epoch milliseconds).
+---
+type Snapshot = {
+	takenAt: Int,
+	likes: Int,
+	reposts: Int,
+	replies: Int,
+	quotes: Int,
+}
+
+---
+`2026-12-11T16:05:00.000Z` as `2026-12-11 16:05`.
+---
+fn minute(iso: String) -> String {
+	iso.slice(0, 16).replace("T", " ")
+}
+
+fn when(millis: Int) -> String {
+	minute(Instant.fromEpochMillis(millis).toString())
+}
+
+fn signed(n: Int) -> String {
+	if n > 0 { "+\(n)" } else { "\(n)" }
+}
+
+fn layout(title: String, body: Html) -> Html {
+	html"""
+	<!doctype html>
+	<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1">
+		<title>\(title)</title>
+		<style>
+			:root { color-scheme: light dark; }
+			body { font: 16px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+			table { width: 100%; border-collapse: collapse; }
+			th, td { padding: .4rem .6rem; text-align: right; vertical-align: top; border-bottom: 1px solid #8884; font-variant-numeric: tabular-nums; }
+			th:first-child, td:first-child { text-align: left; }
+			.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+			.muted { opacity: .65; font-size: .85rem; }
+			meter { width: 8rem; }
+		</style>
+	</head>
+	<body>
+		<h1>\(title)</h1>
+		\(body)
+	</body>
+	</html>
+	"""
+}
+
+fn row(s: Summary) -> Html {
+	html"""
+	<tr>
+		<td>
+			<div class="text">\(s.text)</div>
+			<a class="muted" href="/post/\(s.rkey)">\(when(s.createdAt.toEpochMillis())) UTC</a>
+		</td>
+		<td>\(s.likes)</td>
+		<td>\(signed(s.gained))</td>
+		<td>\(s.reposts)</td>
+		<td>\(s.replies)</td>
+		<td>\(s.quotes)</td>
+	</tr>
+	"""
+}
+
+fn home(handle: String, posts: List[Summary]) -> Html {
+	let body = match posts.max((p) => p.lastSeen) {
+		None => html"<p>Nothing collected yet. The first check runs within 15 minutes.</p>",
+		Some(checked) => Html.join(
+			[
+				html"""
+				<p class="muted">Last checked \(when(checked)) UTC</p>
+				<table>
+					<thead><tr><th>Post</th><th>Likes</th><th>24h</th><th>Reposts</th><th>Replies</th><th>Quotes</th></tr></thead>
+					<tbody>
+				""",
+				Html.join(posts.map(row)),
+				html"</tbody></table>",
+			]
+		),
+	}
+	layout("Posts by @\(handle)", body)
+}
+
+---
+One snapshot, with a bar for its likes against the post's highest count.
+---
+fn historyRow(s: Snapshot, top: Int) -> Html {
+	html"""
+	<tr>
+		<td>\(when(s.takenAt))</td>
+		<td><meter max="\(top)" value="\(s.likes)"></meter> \(s.likes)</td>
+		<td>\(s.reposts)</td>
+		<td>\(s.replies)</td>
+		<td>\(s.quotes)</td>
+	</tr>
+	"""
+}
+
+fn detail(post: Summary, history: List[Snapshot]) -> Html {
+	// The link uses the author's DID, from the URI, so it survives a change of handle.
+	// `Href.of` stays in this commons: calling it from the context makes Bynk
+	// emit TypeScript with a duplicate `of` (TS2300): bynk-lang/bynk#5405.
+	let did = match post.uri.split("/").get(2) {
+		Some(d) => d,
+		None => "",
+	}
+	let original = "https://bsky.app/profile/\(did)/post/\(post.rkey.percentEncode())"
+	let link = match Href.of(original) {
+		Some(href) => html"<a href=\"\(href)\">View on Bluesky</a>",
+		None => Html.empty(),
+	}
+	let top = match history.max((s) => s.likes) {
+		Some(n) => if n > 0 { n } else { 1 },
+		None => 1,
+	}
+	layout(
+		"Post history",
+		Html.join(
+			[
+				html"""
+				<p><a href="/">All posts</a></p>
+				<p class="text">\(post.text)</p>
+				<p class="muted">Posted \(when(post.createdAt.toEpochMillis())) UTC. \(link)</p>
+				<p class="muted">Newest first. A row is added only when a count changes.</p>
+				<table>
+					<thead><tr><th>From (UTC)</th><th>Likes</th><th>Reposts</th><th>Replies</th><th>Quotes</th></tr></thead>
+					<tbody>
+				""",
+				Html.join(history.reverse().map((s) => historyRow(s, top))),
+				html"</tbody></table>",
+			]
+		)
+	)
+}

@@ -1,0 +1,86 @@
+suite bsky {
+	consumes bynk { Fetch, FetchError, Response }
+	consumes bynk.cloudflare { SqlValue }
+
+	fn answer(body: String) -> Result[Response, FetchError] {
+		Ok(Response { status: 200, headers: Map.empty(), body: body })
+	}
+
+	--- Two of the account's posts (one with markup, one with no `quoteCount`) and a repost.
+	fn feedWith(likes: Int) -> String {
+		"""
+		{"cursor":"x","feed":[
+			{"post":{"uri":"at://did:plc:me/app.bsky.feed.post/aaa","cid":"c1","record":{"$type":"app.bsky.feed.post","text":"<b>hello</b>","createdAt":"2026-12-10T18:00:00+09:00"},"likeCount":LIKES,"repostCount":2,"replyCount":1,"quoteCount":0}},
+			{"post":{"uri":"at://did:plc:me/app.bsky.feed.post/bbb","record":{"text":"second","createdAt":"2026-12-09T09:00:00.000Z"},"likeCount":0,"repostCount":0,"replyCount":0}},
+			{"post":{"uri":"at://did:plc:other/app.bsky.feed.post/ccc","record":{"text":"someone else","createdAt":"2026-12-08T09:00:00.000Z"},"likeCount":99},"reason":{"$type":"app.bsky.feed.defs#reasonRepost","indexedAt":"2026-12-10T10:00:00.000Z"}}
+		]}
+		""".replace("LIKES", likes.toString())
+	}
+
+	case "reposts of other people's posts are left out" {
+		let decoded = Json.decode[Feed](feedWith(5))
+		match decoded {
+			Ok(f) => expect ownPosts(f).map((p) => rkey(p.uri)) == ["aaa", "bbb"],
+			Err(_) => expect false,
+		}
+	}
+
+	case "a snapshot is kept only when a count changes" {
+		stub Fetch.send(_) returns each [answer(feedWith(5)), answer(feedWith(5)), answer(feedWith(8))]
+		let a <- collect.schedule("*/15 * * * *", Instant.fromEpochMillis(1000))
+		let b <- collect.schedule("*/15 * * * *", Instant.fromEpochMillis(2000))
+		let c <- collect.schedule("*/15 * * * *", Instant.fromEpochMillis(3000))
+		expect a is Ok(_)
+		expect b is Ok(_)
+		expect c is Ok(_)
+		let rows <- Stats.select[Snapshot](
+			"""sql
+			FROM snapshots WHERE uri = ?1 ORDER BY takenAt
+			""",
+			[Text("at://did:plc:me/app.bsky.feed.post/aaa")]
+		)
+		match rows {
+			Ok(list) => {
+				expect list.map((s) => s.likes) == [5, 8]
+				expect list.map((s) => s.takenAt) == [1000, 3000]
+			},
+			Err(_) => expect false,
+		}
+	}
+
+	case "the dashboard lists posts, escapes their text and shows the gain" {
+		stub Fetch.send(_) returns each [answer(feedWith(5)), answer(feedWith(8))]
+		let _ <- collect.schedule("*/15 * * * *", Instant.fromEpochMillis(1000))
+		let _ <- collect.schedule("*/15 * * * *", Instant.fromEpochMillis(2000))
+		let r <- web.GET("/") by Visitor
+		match r {
+			Page(h) => {
+				expect h.toString().contains("&lt;b&gt;hello&lt;/b&gt;")
+				expect h.toString().contains("<td>+3</td>")
+				expect h.toString().contains("/post/aaa")
+				expect h.toString().contains("2026-12-10 09:00 UTC")
+				expect !h.toString().contains("someone else")
+			},
+			_ => expect false,
+		}
+	}
+
+	case "a post has a history page" {
+		stub Fetch.send(_) returns answer(feedWith(5))
+		let _ <- collect.schedule("*/15 * * * *", Instant.fromEpochMillis(1000))
+		let r <- web.GET("/post/:id", "aaa") by Visitor
+		let missing <- web.GET("/post/:id", "zzz") by Visitor
+		expect missing is NotFound
+		match r {
+			Page(h) => expect h.toString().contains("https://bsky.app/profile/did:plc:me/post/aaa"),
+			_ => expect false,
+		}
+	}
+
+	case "a failed fetch is reported and stores nothing" {
+		stub Fetch.send(_) returns Err(Network)
+		let r <- collect.schedule("*/15 * * * *", Instant.fromEpochMillis(1000))
+		expect r is Err(_)
+		expect Stats.batch called 0 times
+	}
+}

@@ -1,0 +1,57 @@
+commons feed
+
+---
+The parts of Bluesky's `app.bsky.feed.getAuthorFeed` response the tracker
+reads. Keys not declared here are ignored.
+---
+type Feed = {
+	feed: List[Item],
+}
+
+---
+One entry of the feed. `reason` is present when the entry is there for some
+reason other than the account writing it, such as a repost.
+---
+type Item = {
+	post: Post,
+	reason: Option[Reason],
+}
+
+type Reason = {
+	indexedAt: Option[String],
+}
+
+type Post = {
+	uri: String,
+	record: PostRecord,
+	likeCount: Option[Int],
+	repostCount: Option[Int],
+	replyCount: Option[Int],
+	quoteCount: Option[Int],
+}
+
+type PostRecord = {
+	text: String,
+	createdAt: Instant,
+}
+
+---
+The account's own posts: reposts of other people's are left out.
+---
+fn ownPosts(f: Feed) -> List[Post] {
+	f.feed.filter((i) => i.reason is None).map((i) => i.post)
+}
+
+---
+The record key, the last segment of an `at://` URI.
+---
+fn rkey(uri: String) -> String {
+	uri.split("/").lastOrElse(uri)
+}
+
+fn count(n: Option[Int]) -> Int {
+	match n {
+		Some(v) => v,
+		None => 0,
+	}
+}
