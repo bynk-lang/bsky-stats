@@ -1,0 +1,149 @@
+context bsky
+
+uses bynk.html
+uses feed
+uses views
+consumes bynk { Clock, Fetch, Logger, Method, Request }
+consumes bynk.cloudflare { D1, SqlStatement, SqlValue }
+
+--- The tracked account. Set `BSKY_HANDLE` in `bynk.toml`.
+const Account: String = env(BSKY_HANDLE)
+
+capability Stats = D1
+
+const SavePost: String = """sql
+INSERT INTO posts (uri, rkey, text, createdAt, firstSeen, lastSeen)
+VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+ON CONFLICT (uri) DO UPDATE SET text = excluded.text, lastSeen = excluded.lastSeen
+"""
+
+--- Adds a snapshot only when a count differs from the post's latest one.
+const SaveSnapshot: String = """sql
+INSERT OR IGNORE INTO snapshots (uri, takenAt, likes, reposts, replies, quotes)
+SELECT ?1, ?2, ?3, ?4, ?5, ?6
+WHERE NOT EXISTS (
+	SELECT 1
+	FROM (
+		SELECT likes, reposts, replies, quotes FROM snapshots
+		WHERE uri = ?1 ORDER BY takenAt DESC LIMIT 1
+	)
+	WHERE likes = ?3 AND reposts = ?4 AND replies = ?5 AND quotes = ?6
+)
+"""
+
+--- Every post with its latest counts. `?1` is the time a day ago.
+const Summaries: String = """sql
+SELECT p.uri, p.rkey, p.text, p.createdAt, s.likes, s.reposts, s.replies, s.quotes,
+	s.likes - COALESCE(
+		(SELECT likes FROM snapshots WHERE uri = p.uri AND takenAt <= ?1 ORDER BY takenAt DESC LIMIT 1),
+		(SELECT likes FROM snapshots WHERE uri = p.uri ORDER BY takenAt LIMIT 1)
+	) AS gained,
+	p.lastSeen
+FROM posts p
+JOIN snapshots s ON s.uri = p.uri
+	AND s.takenAt = (SELECT max(takenAt) FROM snapshots WHERE uri = p.uri)
+ORDER BY p.createdAt DESC
+LIMIT 100
+"""
+
+const OneSummary: String = """sql
+SELECT p.uri, p.rkey, p.text, p.createdAt, s.likes, s.reposts, s.replies, s.quotes,
+	0 AS gained, p.lastSeen
+FROM posts p
+JOIN snapshots s ON s.uri = p.uri
+WHERE p.rkey = ?1
+ORDER BY s.takenAt DESC
+LIMIT 1
+"""
+
+---
+Every 15 minutes, read the account's latest 100 posts and self-threads and
+record their counts.
+---
+service collect from cron {
+	on schedule("*/15 * * * *") (at: Instant)
+		-> Effect[Result[(), String]]
+		given Fetch, Logger, Stats
+	{
+		let url = "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=\(Account.percentEncode())&limit=100&filter=posts_and_author_threads"
+		let sent <- Fetch.send(Request { method: Get, url: url })
+		match sent {
+			Err(_) => Err("could not reach Bluesky"),
+			Ok(res) => if res.status != 200 {
+				Err("Bluesky answered \(res.status)")
+			} else {
+				let Ok(f) = Json.decode[Feed](res.body) else match {
+					Err(e) => Err("unexpected feed: \(e.message)"),
+				}
+				let now = at.toEpochMillis()
+				let posts = ownPosts(f)
+				let writes = posts.flatMap((p) => [
+					SqlStatement {
+						sql: SavePost,
+						params: [
+							Text(p.uri),
+							Text(rkey(p.uri)),
+							Text(p.record.text),
+							Timestamp(p.record.createdAt),
+							Integer(now),
+						],
+					},
+					SqlStatement {
+						sql: SaveSnapshot,
+						params: [
+							Text(p.uri),
+							Integer(now),
+							Integer(count(p.likeCount)),
+							Integer(count(p.repostCount)),
+							Integer(count(p.replyCount)),
+							Integer(count(p.quoteCount)),
+						],
+					},
+				])
+				let saved <- Stats.batch(writes)
+				let Ok(_) = saved else { Err("could not store the counts") }
+				do Logger.info("checked \(posts.length()) posts for @\(Account)")
+				Ok(())
+			},
+		}
+	}
+}
+
+service web from http {
+	security {
+		csp: computed,
+	}
+
+	on GET("/") () -> Effect[HttpResult[()]] by Visitor given Clock, Stats {
+		let now <- Clock.now()
+		let rows <- Stats.all(Summaries, [Integer((now - 24.hours).toEpochMillis())])
+		let Ok(text) = rows else { ServerError("the posts did not load") }
+		let Ok(posts) = Json.decodeSql[List[Summary]](text) else {
+			ServerError("the posts did not decode")
+		}
+		Page(home(Account, posts))
+	}
+
+	on GET("/post/:id") (id: String) -> Effect[HttpResult[()]] by Visitor given Stats {
+		let found <- Stats.first(OneSummary, [Text(id)])
+		let history <- Stats.select[Snapshot](
+			"""sql
+			FROM snapshots
+			WHERE uri = (SELECT uri FROM posts WHERE rkey = ?1)
+			ORDER BY takenAt
+			""",
+			[Text(id)]
+		)
+		match found {
+			Err(_) => ServerError("the post did not load"),
+			Ok(None) => NotFound,
+			Ok(Some(text)) => match Json.decodeSql[Summary](text) {
+				Err(_) => ServerError("the post did not decode"),
+				Ok(post) => match history {
+					Err(_) => ServerError("the history did not load"),
+					Ok(snapshots) => Page(detail(post, snapshots)),
+				},
+			},
+		}
+	}
+}
