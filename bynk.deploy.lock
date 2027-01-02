@@ -9,7 +9,7 @@ id = "2da459aa-4790-4eff-91b4-ec8c13380257"
 [environments.default.workers.bsky]
 deployed = true
 consumes = []
-build = "w96b1d2dc405a97f"
+build = "we3595da9d3050d9"
 account = "0d0f8e1896ef6130b4c8d26b86349332"
 
 [environments.default.workers.bsky.contracts]
